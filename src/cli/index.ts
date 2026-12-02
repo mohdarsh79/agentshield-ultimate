@@ -2,6 +2,7 @@
 
 import * as fs from "fs";
 import * as path from "path";
+import * as crypto from "crypto";
 import { AgentShield } from "../sdk";
 import { SecurityReporter } from "../reporting";
 import { DashboardServer } from "../dashboard";
@@ -11,31 +12,73 @@ import { RedTeamRunner } from "../red-team";
 const args = process.argv.slice(2);
 const command = args[0] || "help";
 
+function getPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(__dirname, "..", "..", "..", "package.json");
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+      if (pkg && typeof pkg.version === "string") return pkg.version;
+    }
+  } catch {
+    // Fallback below
+  }
+  return "1.0.1";
+}
+
+function assertSafeConfigDirAndFile(configDir: string, configPath?: string): void {
+  if (fs.existsSync(configDir)) {
+    const dirStat = fs.lstatSync(configDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`Refusing to write configuration inside symlinked or non-directory path: ${configDir}`);
+    }
+  }
+  if (configPath && fs.existsSync(configPath)) {
+    const fileStat = fs.lstatSync(configPath);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      throw new Error(`Refusing to write configuration to symlinked or non-regular file: ${configPath}`);
+    }
+  }
+}
+
+function writeConfigAtomic(configDir: string, configPath: string, data: Record<string, unknown>): void {
+  if (!fs.existsSync(configDir)) {
+    fs.mkdirSync(configDir, { recursive: true });
+  }
+  assertSafeConfigDirAndFile(configDir, configPath);
+  const tmpPath = `${configPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+  fs.renameSync(tmpPath, configPath);
+}
+
 async function runCli(): Promise<void> {
+  const version = getPackageVersion();
   const shield = new AgentShield({ workspaceRoot: process.cwd() });
 
   switch (command) {
     case "version":
     case "-v":
     case "--version": {
-      console.log("AgentShield Ultimate v1.0.0 (Production Release)");
+      console.log(`AgentShield Ultimate v${version}`);
       break;
     }
 
     case "init": {
       console.log("\n[+] Initializing AgentShield Ultimate in current workspace...");
       const configDir = path.join(process.cwd(), ".agentshield");
-      if (!fs.existsSync(configDir)) fs.mkdirSync(configDir, { recursive: true });
+      const configPath = path.join(configDir, "config.json");
+      assertSafeConfigDirAndFile(configDir, configPath);
+
+      if (fs.existsSync(configPath)) {
+        console.log("[i] Existing .agentshield/config.json preserved (not overwritten).");
+        console.log("[✓] AgentShield Ultimate configuration verified.\n");
+        break;
+      }
 
       const configTemplate = {
-        version: "1.0.0",
-        profile: "strict",
-        enforceBrowserAdBlock: true,
-        enforceFilesystemSandbox: true,
-        enforceAntiSsrf: true,
-        enforceHumanApprovalForFinancial: true
+        version,
+        profile: "strict"
       };
-      fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify(configTemplate, null, 2), "utf-8");
+      writeConfigAtomic(configDir, configPath, configTemplate);
       console.log("[✓] Created .agentshield/config.json with strict zero-trust profile.");
       console.log("[✓] AgentShield Ultimate initialized successfully.\n");
       break;
@@ -44,7 +87,6 @@ async function runCli(): Promise<void> {
     case "scan": {
       const isMachineOutput = args.includes("--json") || args.includes("--sarif");
       if (isMachineOutput) {
-        // AS-13: Send status log to stderr so stdout is 100% valid standalone JSON/SARIF
         process.stderr.write("[*] Running comprehensive AgentShield multi-vector workspace scan...\n");
       } else {
         console.log("\n[*] Running comprehensive AgentShield multi-vector workspace scan...");
@@ -81,16 +123,16 @@ async function runCli(): Promise<void> {
       console.log(` Active Policy Profile : ${profile.toUpperCase()}`);
       console.log(" Standard Taxonomies   : STRIDE, MITRE ATLAS, OWASP LLM Top 10");
       console.log("-------------------------------------------------------");
-      console.log(" Trust Boundary 1: LLM Non-Deterministic Cognition -> UNTRUSTED");
-      console.log("   - Enforced by: PromptGuard (injection, jailbreaks, hidden comments, unicode evasion)");
-      console.log(" Trust Boundary 2: Host Operating System & Shell -> SANDBOXED");
-      console.log("   - Enforced by: FilesystemGuard (path traversal, symlink escapes, reserved devices)");
-      console.log("   - Enforced by: CommandGuard (destructive commands, chaining, reverse shells)");
-      console.log(" Trust Boundary 3: Network & External Egress -> ISOLATED");
-      console.log("   - Enforced by: NetworkGuard (cloud metadata SSRF, RFC-1918 subnets, DNS rebinding)");
-      console.log("   - Enforced by: BrowserGuard (ad click hijacking, homograph phishing, open redirects)");
+      console.log(" Trust Boundary 1: Untrusted Inputs -> LEXICAL + ENCAPSULATION");
+      console.log("   - Checked by: PromptGuard (pattern + confusable + base64 checks; not semantic proof)");
+      console.log(" Trust Boundary 2: Host Filesystem & Commands -> APPLICATION POLICY + BROKERS");
+      console.log("   - Checked by: FilesystemGuard / SafeFileBroker (lstat + fd checks; OS sandbox still required)");
+      console.log("   - Checked by: CommandGuard / SafeCommandExecutor (allowlist + shell:false)");
+      console.log(" Trust Boundary 3: Network Egress & Browser -> PREFLIGHT + PINNED CLIENT");
+      console.log("   - Enforced by: NetworkGuard (DNS preflight; executePinnedRequest pins socket IP & TLS SNI)");
+      console.log("   - Checked by: BrowserGuard (URL/DOM snapshot checks; live page requires injected DOM script)");
       console.log(" Trust Boundary 4: High-Risk & Financial Operations -> APPROVAL-GATED");
-      console.log("   - Enforced by: ApprovalEngine (cryptographic SHA-256 parameter binding, single-use)");
+      console.log("   - Enforced by: ApprovalEngine (fail-closed host authenticator + HMAC persistence + single-use)");
       console.log("=======================================================\n");
       break;
     }
@@ -120,7 +162,7 @@ async function runCli(): Promise<void> {
       console.log("\n[*] Running automated transactional remediation...");
       const report = shield.scanWorkspace();
       const res = shield.remediationEngine.remediate(report.findings, process.cwd());
-      console.log(`[✓] Remediated ${res.remediatedCount} findings.`);
+      console.log(`[✓] Recorded ${res.actionsTaken.length} remediation action(s); ${res.remediatedCount} finding(s) fully remediated.`);
       for (const act of res.actionsTaken) {
         console.log(`    - ${act}`);
       }
@@ -132,11 +174,11 @@ async function runCli(): Promise<void> {
       const newProfile = args[1] as "strict" | "balanced" | "dev";
       if (newProfile && ["strict", "balanced", "dev"].includes(newProfile)) {
         shield.policyEngine.setProfile(newProfile);
-        
-        // AS-14: Persist policy profile changes to .agentshield/config.json
+
         const configDir = path.join(process.cwd(), ".agentshield");
-        if (!fs.existsSync(configDir)) fs.mkdirSync(configDir, { recursive: true });
         const configPath = path.join(configDir, "config.json");
+        assertSafeConfigDirAndFile(configDir, configPath);
+
         let currentConfig: Record<string, unknown> = {};
         if (fs.existsSync(configPath)) {
           try {
@@ -146,7 +188,7 @@ async function runCli(): Promise<void> {
           }
         }
         currentConfig.profile = newProfile;
-        fs.writeFileSync(configPath, JSON.stringify(currentConfig, null, 2), "utf-8");
+        writeConfigAtomic(configDir, configPath, currentConfig);
 
         console.log(`\n[✓] Switched and persisted active policy profile to: ${newProfile}\n`);
       } else {
@@ -178,8 +220,8 @@ async function runCli(): Promise<void> {
       console.log(`=======================================================`);
       console.log(` Access URL   : ${inst.url}`);
       console.log(` Bound Port   : ${inst.port}`);
-      console.log(` Session Token: ${inst.authToken}`);
-      console.log(` Security     : HttpOnly cookie session auth & local-only host binding`);
+      console.log(` Expires At   : ${new Date(inst.expiresAt).toISOString()}`);
+      console.log(` Security     : HttpOnly cookie, TTL expiry, CSRF & local-only host binding`);
       console.log(` Press Ctrl+C to terminate dashboard server.`);
       console.log(`=======================================================\n`);
       break;
@@ -191,14 +233,15 @@ AgentShield Ultimate — Autonomous AI Agent Security Framework (CLI)
 Usage: agentshield <command> [options]
 
 Commands:
-  scan [--json|--sarif|--md]  Run comprehensive multi-vector workspace security scan
-  audit                       Audit runtime security configuration and action logs
-  red-team                    Execute live adversarial red-team simulation suite
-  threat-model                Display active trust boundaries and mitigation matrix
-  fix                         Automatically remediate discovered configuration flaws
-  policy <strict|balanced|dev> Persist and configure active runtime policy profile
-  integrations                List supported autonomous agent integrations
-  dashboard [port]            Launch local zero-trust security monitoring web UI
+  init                        Initialize .agentshield/config.json safely
+  scan [--json|--sarif|--md]  Run multi-vector static workspace security scan
+  audit                       Audit workspace configuration and findings
+  red-team                    Execute local adversarial red-team fixture suite
+  threat-model                Display trust boundaries and enforcement scope
+  fix                         Apply safe remediation actions with backup
+  policy <strict|balanced|dev> Persist and configure active policy profile
+  integrations                List agent SDK adapters and support levels
+  dashboard [port]            Launch local authenticated security dashboard
   version                     Display installed AgentShield framework version
 `);
     }

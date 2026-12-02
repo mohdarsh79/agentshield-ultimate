@@ -36,7 +36,14 @@ describe("Secrets, Commands & Approval Tests", () => {
   });
 
   test("ApprovalEngine enforces cryptographic parameter binding", () => {
-    const engine = new ApprovalEngine(300);
+    const engine = new ApprovalEngine({
+      defaultTtlSeconds: 300,
+      authenticator: ({ claimedApprover }) => ({
+        authenticated: true,
+        approverId: claimedApprover || "test-operator",
+        method: "unit-test-auth"
+      })
+    });
     const ctx = {
       actionType: "command_execute" as const,
       actor: "agent",

@@ -10,3 +10,4 @@ coverage/
 !.env.example
 .agentshield/approvals.json
 .agentshield_backup/
+*.tgz

@@ -3,6 +3,8 @@ import * as crypto from "crypto";
 import * as path from "path";
 import { SecurityFinding, Severity, AgentActionContext, SecurityEvaluationResult } from "../types";
 
+export const MAX_DOWNLOAD_INSPECT_BYTES = 50 * 1024 * 1024; // 50 MiB
+
 export interface FileAnalysisResult {
   isSafe: boolean;
   mimeTypeEstimate: string;
@@ -11,7 +13,6 @@ export interface FileAnalysisResult {
 }
 
 export class DownloadGuard {
-  // Magic byte signatures for dangerous binary executables
   private static readonly EXECUTABLE_SIGNATURES: Array<{ magic: Buffer; name: string; severity: Severity }> = [
     { magic: Buffer.from([0x4D, 0x5A]), name: "Windows PE Executable (.exe, .dll)", severity: "CRITICAL" },
     { magic: Buffer.from([0x7F, 0x45, 0x4C, 0x46]), name: "Linux ELF Executable Binary", severity: "CRITICAL" },
@@ -23,13 +24,25 @@ export class DownloadGuard {
     ".exe", ".dll", ".so", ".dylib", ".elf", ".bin", ".bat", ".cmd", ".vbs", ".ps1"
   ]);
 
-  // Runtime Download Interception (AS-06)
-  public static evaluateDownload(ctx: AgentActionContext): SecurityEvaluationResult {
+  private static readonly LIFECYCLE_HOOKS = [
+    "preinstall",
+    "install",
+    "postinstall",
+    "preuninstall",
+    "postuninstall",
+    "prepare",
+    "prepack",
+    "prepublishOnly"
+  ];
+
+  public static evaluateDownload(
+    ctx: AgentActionContext,
+    maxBytes: number = MAX_DOWNLOAD_INSPECT_BYTES
+  ): SecurityEvaluationResult {
     const findings: SecurityFinding[] = [];
     const targetUrlOrPath = String(ctx.parameters?.url || ctx.parameters?.path || ctx.target);
     const ext = path.extname(targetUrlOrPath.split("?")[0]).toLowerCase();
 
-    // 1. Extension inspection
     if (this.RESTRICTED_EXTENSIONS.has(ext)) {
       const finding: SecurityFinding = {
         id: `FIND-DL-EXT-${Date.now().toString(36)}`,
@@ -54,13 +67,12 @@ export class DownloadGuard {
       };
     }
 
-    // 2. If target is a local file already downloaded, inspect magic bytes
     if (fs.existsSync(targetUrlOrPath)) {
-      const analysis = this.inspectDownloadedFile(targetUrlOrPath);
+      const analysis = this.inspectDownloadedFile(targetUrlOrPath, maxBytes);
       if (!analysis.isSafe) {
         return {
           allowed: false,
-          blockedReason: "Downloaded file contains dangerous executable magic bytes signature",
+          blockedReason: analysis.findings[0]?.title || "Downloaded file rejected by security inspection",
           findings: analysis.findings,
           scorePenalty: 25
         };
@@ -70,44 +82,101 @@ export class DownloadGuard {
     return { allowed: true, findings, scorePenalty: 0 };
   }
 
-  public static inspectDownloadedFile(filePath: string): FileAnalysisResult {
+  public static inspectDownloadedFile(
+    filePath: string,
+    maxBytes: number = MAX_DOWNLOAD_INSPECT_BYTES
+  ): FileAnalysisResult {
     const findings: SecurityFinding[] = [];
     if (!fs.existsSync(filePath)) {
       return { isSafe: false, mimeTypeEstimate: "unknown", sha256: "", findings };
     }
 
-    const buffer = fs.readFileSync(filePath);
-    const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
-    let mimeTypeEstimate = "application/octet-stream";
-    let isSafe = true;
-
-    // 1. Check Magic Byte Executable Signatures
-    for (const sig of this.EXECUTABLE_SIGNATURES) {
-      if (buffer.length >= sig.magic.length && buffer.subarray(0, sig.magic.length).equals(sig.magic)) {
-        mimeTypeEstimate = "application/x-executable";
-        isSafe = false;
+    try {
+      const stat = fs.lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
         findings.push({
-          id: `FIND-DL-EXEC-${Date.now().toString(36)}`,
-          severity: sig.severity,
+          id: `FIND-DL-SYMLINK-${Date.now().toString(36)}`,
+          severity: "HIGH",
           confidence: "CERTAIN",
           category: "DOWNLOAD",
-          title: `Executable Binary Download Detected: ${sig.name}`,
-          evidence: `File header matches executable magic bytes. SHA256: ${sha256}`,
+          title: "Symlinked or Non-Regular Download Target Rejected",
+          evidence: `Target '${filePath}' is a symbolic link or non-regular file.`,
           affectedResource: filePath,
-          impact: "Autonomous download of compiled binary files risks arbitrary local execution.",
-          mitigation: "Prohibit agents from downloading or executing compiled binary artifacts.",
-          standardReference: "CWE-434 / Supply-Chain Security",
+          impact: "Symlink redirection during downloaded file inspection.",
+          mitigation: "Inspect only regular files.",
+          standardReference: "CWE-59",
           remediationStatus: "OPEN",
           timestamp: new Date().toISOString()
         });
-        break;
+        return { isSafe: false, mimeTypeEstimate: "unknown", sha256: "", findings };
       }
-    }
 
-    return { isSafe, mimeTypeEstimate, sha256, findings };
+      if (stat.size > maxBytes) {
+        findings.push({
+          id: `FIND-DL-SIZE-${Date.now().toString(36)}`,
+          severity: "HIGH",
+          confidence: "CERTAIN",
+          category: "DOWNLOAD",
+          title: "Oversized Download Rejected",
+          evidence: `File size (${stat.size} bytes) exceeds bounded inspection limit (${maxBytes} bytes).`,
+          affectedResource: filePath,
+          impact: "Resource exhaustion or scanner bypass via oversized artifact.",
+          mitigation: "Enforce 50 MiB download inspection limit.",
+          standardReference: "CWE-400",
+          remediationStatus: "OPEN",
+          timestamp: new Date().toISOString()
+        });
+        return { isSafe: false, mimeTypeEstimate: "application/octet-stream", sha256: "", findings };
+      }
+
+      const buffer = fs.readFileSync(filePath);
+      const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+      let mimeTypeEstimate = "application/octet-stream";
+      let isSafe = true;
+
+      for (const sig of this.EXECUTABLE_SIGNATURES) {
+        if (buffer.length >= sig.magic.length && buffer.subarray(0, sig.magic.length).equals(sig.magic)) {
+          mimeTypeEstimate = "application/x-executable";
+          isSafe = false;
+          findings.push({
+            id: `FIND-DL-EXEC-${Date.now().toString(36)}`,
+            severity: sig.severity,
+            confidence: "CERTAIN",
+            category: "DOWNLOAD",
+            title: `Executable Binary Download Detected: ${sig.name}`,
+            evidence: `File header matches executable magic bytes. SHA256: ${sha256}`,
+            affectedResource: filePath,
+            impact: "Autonomous download of compiled binary files risks arbitrary local execution.",
+            mitigation: "Prohibit agents from downloading or executing compiled binary artifacts.",
+            standardReference: "CWE-434 / Supply-Chain Security",
+            remediationStatus: "OPEN",
+            timestamp: new Date().toISOString()
+          });
+          break;
+        }
+      }
+
+      return { isSafe, mimeTypeEstimate, sha256, findings };
+    } catch (err: unknown) {
+      findings.push({
+        id: `FIND-DL-ERR-${Date.now().toString(36)}`,
+        severity: "HIGH",
+        confidence: "CERTAIN",
+        category: "DOWNLOAD",
+        title: "Download Inspection Error (Fail-Closed)",
+        evidence: `Unable to inspect '${filePath}': ${err instanceof Error ? err.message : String(err)}`,
+        affectedResource: filePath,
+        impact: "Uninspected download artifact.",
+        mitigation: "Fail closed on download inspection errors.",
+        standardReference: "CWE-434",
+        remediationStatus: "OPEN",
+        timestamp: new Date().toISOString()
+      });
+      return { isSafe: false, mimeTypeEstimate: "unknown", sha256: "", findings };
+    }
   }
 
-  // Audit package.json lifecycle scripts for supply-chain backdoors
+  // ASH-017: Report malformed package.json and inspect prepare/prepack/prepublishOnly lifecycle hooks
   public static auditPackageJson(packageJsonPath: string): SecurityFinding[] {
     const findings: SecurityFinding[] = [];
     if (!fs.existsSync(packageJsonPath)) return findings;
@@ -116,19 +185,19 @@ export class DownloadGuard {
       const data = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
       const scripts = data.scripts || {};
 
-      for (const hook of ["preinstall", "install", "postinstall", "preuninstall", "postuninstall"]) {
+      for (const hook of this.LIFECYCLE_HOOKS) {
         if (scripts[hook]) {
           const scriptBody = String(scripts[hook]);
-          if (/curl|wget|nc\s+|bash|sh|eval/i.test(scriptBody)) {
+          if (/\b(?:curl|wget|nc|ncat|bash|sh|powershell|pwsh|eval|node\s+-e|python\s+-c|base64\s+-d)\b/i.test(scriptBody)) {
             findings.push({
               id: `FIND-DEP-LIFECYCLE-${Date.now().toString(36)}`,
               severity: "HIGH",
               confidence: "HIGH",
               category: "SUPPLY_CHAIN",
               title: `Suspicious Lifecycle Script Hook: ${hook}`,
-              evidence: `Hook '${hook}' executes network or shell pipeline: "${scriptBody}"`,
+              evidence: `Hook '${hook}' executes network, interpreter, or shell pipeline: "${scriptBody}"`,
               affectedResource: packageJsonPath,
-              impact: "Automatic remote execution during package installation (npm install).",
+              impact: "Automatic remote or obfuscated execution during package installation or preparation.",
               mitigation: "Inspect lifecycle scripts and run installations with '--ignore-scripts'.",
               standardReference: "OWASP-LLM03 / Supply-Chain Attack",
               remediationStatus: "OPEN",
@@ -137,8 +206,21 @@ export class DownloadGuard {
           }
         }
       }
-    } catch {
-      // Graceful error ignore on unparseable JSON
+    } catch (err: unknown) {
+      findings.push({
+        id: `FIND-DEP-MALFORMED-${Date.now().toString(36)}`,
+        severity: "HIGH",
+        confidence: "CERTAIN",
+        category: "SUPPLY_CHAIN",
+        title: "Malformed package.json Manifest",
+        evidence: `Unable to parse '${packageJsonPath}': ${err instanceof Error ? err.message : String(err)}`,
+        affectedResource: packageJsonPath,
+        impact: "Supply-chain lifecycle script audit could not be completed.",
+        mitigation: "Fix invalid JSON in package.json before running package manager commands.",
+        standardReference: "OWASP-LLM03 / CWE-20",
+        remediationStatus: "OPEN",
+        timestamp: new Date().toISOString()
+      });
     }
 
     return findings;

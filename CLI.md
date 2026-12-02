@@ -1,19 +1,16 @@
 # CLI Reference
 
-The `agentshield` command-line utility provides scanning, auditing, and remediation capabilities.
+The `agentshield` CLI operates on the current working directory (`process.cwd()`).
 
 ## Commands
 
-- `agentshield init`: Initialize configuration in the current workspace.
-- `agentshield scan [options]`:
-  - `--json`: Output report as JSON.
-  - `--sarif`: Output report in SARIF v2.1.0 format.
-  - `--md`: Output report in GitHub-flavored Markdown.
-- `agentshield audit`: Audit configuration posture and tamper-evident event log.
-- `agentshield threat-model`: Display STRIDE threat model summary.
-- `agentshield red-team`: Run adversarial attack simulation suite.
-- `agentshield fix`: Safely apply automated remediations with snapshot backups.
-- `agentshield policy [strict|balanced|dev]`: View or switch policy profile.
-- `agentshield integrations`: Display supported AI agent integrations.
-- `agentshield dashboard`: Launch local authenticated security dashboard.
-- `agentshield version`: Display version information.
+- `agentshield init`: Creates `.agentshield/config.json` with `strict` profile if absent; preserves existing configuration and refuses symlinked `.agentshield` / `config.json` paths.
+- `agentshield scan [--json|--sarif|--md]`: Runs static workspace scan and outputs ANSI, JSON, SARIF 2.1.0, or Markdown (redacting detected secrets).
+- `agentshield audit` / `checkup`: Displays workspace security posture report.
+- `agentshield threat-model`: Prints trust boundaries and enforcement scope.
+- `agentshield red-team`: Executes 13 deterministic local adversarial guard scenarios.
+- `agentshield fix`: Applies safe preventive actions (e.g., `.gitignore` rules for `.env` with backup) while preserving `ACTION_REQUIRED` status on unresolved risks.
+- `agentshield policy [strict|balanced|dev]`: Views or atomically updates `.agentshield/config.json` `profile` (refusing symlinked paths).
+- `agentshield integrations`: Lists agent adapter support levels truthfully (`SDK_WRAPPER`, `INSTRUCTIONS_ONLY`, `UNIMPLEMENTED_NATIVE`).
+- `agentshield dashboard [port]`: Starts localhost-only authenticated dashboard with 30-minute default session TTL and CSRF protection.
+- `agentshield version`: Prints installed package version.

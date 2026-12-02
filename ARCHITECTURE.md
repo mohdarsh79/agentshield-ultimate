@@ -1,123 +1,42 @@
 # AgentShield Ultimate: Architecture Specification
 
 **Project**: AgentShield Ultimate (`agentshield-ultimate`)  
-**Architecture Type**: Modular Zero-Trust Enforcement Engine & Universal Security Skill  
-**Platform**: Node.js >= 18.0.0 / TypeScript (ESM & CommonJS)  
+**Version**: 1.0.1  
+**Architecture Type**: Application-Level Policy SDK, Capability Brokers, and Static Auditor  
+**Platform**: Node.js >= 20.0.0 / TypeScript (CommonJS)
 
 ---
 
-## 1. High-Level Modular Architecture
+## 1. Enforcement Architecture & Trust Boundaries
 
-AgentShield Ultimate is designed around an decoupled, event-driven, zero-trust architecture. It contains 14 specialized security modules governed by a central Policy and Risk Engine.
+AgentShield Ultimate operates as an in-process TypeScript SDK and CLI with explicit capability brokers. It does **not** replace OS-level sandboxing (containers, seccomp, mount namespaces, AppContainer, or network firewalls).
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                             AGENTSHIELD CLI & SDK                           │
-│     CLI (commander) │ TypeScript SDK │ REST/MCP Server │ Universal Skill    │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-┌──────────────────────────────────────▼──────────────────────────────────────┐
-│                      CENTRAL POLICY & RISK ENGINE                           │
-│  - Config & Rule Store (Strict / Balanced / Dev)                            │
-│  - Event Bus & Telemetry Pipeline                                           │
-│  - Audit Logger (JSONL with SHA-256 Hash Chaining)                          │
-│  - Risk Scoring & Assessment Engine (0-100 Score, A-F Grade)                │
-└──────┬───────────────────────────────┬───────────────────────────────┬──────┘
-       │                               │                               │
-┌──────▼──────────────────────┐ ┌──────▼──────────────────────┐ ┌──────▼──────┐
-│      PERIMETER GUARDS       │ │      RUNTIME GUARDS         │ │ GOVERNANCE  │
-├─────────────────────────────┤ ├─────────────────────────────┤ ├─────────────┤
-│ 1. Prompt Guard             │ │ 5. Filesystem Guard         │ │ 11. Human   │
-│    - Direct & Indirect PI   │ │    - Workspace Sandbox      │ │     Approval│
-│    - Tool/Schema Poisoning  │ │    - Path Traversal Block   │ │     Engine  │
-│    - Unicode & Homoglyphs   │ │    - Sensitive File Deny    │ │ 12. Security│
-│                             │ │                             │ │     Dashboard│
-│ 2. Browser Guard            │ │ 6. Network Guard            │ │ 13. Auto-   │
-│    - Ad / Sponsored Blocker │ │    - SSRF & Cloud Metadata  │ │     Remedia-│
-│    - Phishing & Homographs  │ │    - RFC 1918 Private Block │ │     tion    │
-│    - Action Interceptor     │ │    - Egress Filtering       │ │ 14. Report- │
-│                             │ │                             │ │     ing     │
-│ 3. Skill Scanner            │ │ 7. Secret Guard             │ │     (SARIF, │
-│    - SKILL.md AST Analysis  │ │    - 50+ Entropy Signatures │ │     Markdown,│
-│    - Hidden Script Checks   │ │    - Redaction & Vault      │ │     JSON)   │
-│                             │ │                             │ └─────────────┘
-│ 4. MCP Guard                │ │ 8. Command Guard            │
-│    - Tool Poisoning Audit   │ │    - Shell Injection Def.   │
-│    - Permission Auditor     │ │    - Command Allowlisting   │
-│                             │ │                             │
-│                             │ │ 9. Download Guard           │
-│                             │ │    - Magic Byte Sniffing    │
-│                             │ │    - Archive Zip-Slip Def.  │
-│                             │ │                             │
-│                             │ │ 10. Supply Chain Guard      │
-│                             │ │     - Lockfile Validator    │
-│                             │ │     - Script Hook Auditor   │
-└─────────────────────────────┘ └─────────────────────────────┘
-```
+- **Default-Deny Policy Gate (`PolicyEngine`)**: Rejects unrecognized `actionType` values by default, ignores caller-supplied bypass flags, and fails closed on rule evaluation exceptions.
+- **Mandatory Brokered Execution (`AgentShield.*Protected`, `SafeFileBroker`, `NetworkGuard.executePinnedRequest`, `CommandGuard.executeSafeCommand`, `McpRuntimeProxy`)**: Performs security evaluation and approval verification immediately prior to executing the underlying bounded I/O operation.
+- **Advisory vs Enforced**: Direct calls to `fs`, `child_process`, `http`, or `fetch` outside AgentShield brokers/wrappers are **not** intercepted by the SDK.
 
 ---
 
-## 2. Component Design & Responsibilities
+## 2. Subsystems
 
-### 2.1 Core Subsystem (`src/core/`)
-- `PolicyEngine`: Loads and validates policy profiles (`strict`, `balanced`, `dev`). Evaluates proposed agent actions against rule sets in constant time.
-- `RiskEngine`: Computes unified risk assessments based on severity (CRITICAL, HIGH, MEDIUM, LOW, INFORMATIONAL), category weights, and historical audit context. Computes 0–100 Security Score and letter grades.
-- `AuditLogger`: Writes immutable, structured records to `audit.jsonl` with timestamps, action hashes, and caller metadata.
-- `EventBus`: Decoupled publish/subscribe bus for real-time alerting, dashboard streaming, and metrics collection.
+### 2.1 Core (`src/core/`)
+- `PolicyEngine`: Validates policy profiles (`strict`, `balanced`, `dev`), enforces default-deny for unknown actions, and gates `financial_transfer`, `file_delete`, and package install actions.
+- `RiskEngine`: Computes deterministic severity-weighted scores (`0–100`), deduplicates identical active findings, keeps `ACTION_REQUIRED` findings active, and calculates an `AssuranceAssessment` reflecting static scanner coverage and unverified runtime boundaries.
+- `AuditLogger`: Redacts secrets before hashing, chains SHA-256 records, supports keyed `HMAC_SHA256` authentication when a `>= 32`-byte key is supplied (marking unkeyed logs `authenticated: false`), rejects symlinked paths, and enforces bounded log rotation.
+- `EventBus`: Publishes findings and evaluation events.
 
-### 2.2 Perimeter Defense
-- `PromptGuard`: Multi-layered classifier detecting prompt injection patterns, role-reversal attempts, hidden instructions, base64 payloads, and Unicode zero-width evasion.
-- `BrowserGuard`: Intercepts headless/live browser automation events. Inspects DOM selector targets, text content, and URLs. Blocks interactions with sponsored ads, tracking nodes, and untrusted redirect loops.
-- `SkillScanner`: Analyzes agent skills, markdown instructions, and plugin manifests for malicious shell commands, credential harvesting patterns, and stealth instructions.
-- `McpGuard`: Audits Model Context Protocol server registrations and tool definitions to prevent schema injection and unauthorized tool escalation.
+### 2.2 Runtime & Perimeter Guards
+- `FilesystemGuard` & `SafeFileBroker`: Multi-decode traversal checks, null/UNC/ADS/reserved-device blocks, `.agentshield` tamper protection, segment-by-segment `lstatSync` symlink checks (including dangling symlinks), and `O_NOFOLLOW` + `lstat`/`fstat` inode matching.
+- `NetworkGuard`: Comprehensive IPv4/IPv6/IPv4-mapped IPv6 checks, sync hostname denial, fail-closed async DNS resolution, and `executePinnedRequest` socket-level IP pinning with TLS SNI preservation and hop-by-hop redirect revalidation.
+- `CommandGuard`: Lexical destructive/chaining checks plus `executeSafeCommand` (`shell: false`, executable allowlist, blocked shell/script extensions, interpreter flag restrictions, `cwd` confinement, sanitized `env`, timeout & output bounds).
+- `PromptGuard`: Unicode bidi/zero-width stripping, Cyrillic/Greek confusable normalization, Base64 decoding, fake system delimiter checks, quoted educational classification, `encapsulateUntrusted` nonce envelopes, and 1 MiB input cap.
+- `SecretGuard`: 18 pattern families (cloud keys, DB URIs, PEM keys, webhooks, OAuth, JWTs) + Shannon entropy detection (`calculateEntropy`) and 10 MiB input cap.
+- `BrowserGuard`: URL/scheme/homograph/open-redirect checks, click `href` validation, DOM snapshot & redirect-chain inspection, and injectable DOM guard script generation (`createDomGuardScript`).
+- `McpGuard` & `McpRuntimeProxy`: Config & URL parsing, malformed JSON reporting, tool poisoning quarantine, schema validation, and runtime `tools/call` enforcement.
+- `DownloadGuard`: Executable extension & magic-byte checks, 50 MiB file cap, symlink rejection, and `package.json` lifecycle script auditing (`prepare`, `preinstall`, `install`, `postinstall`, etc.).
 
-### 2.3 Runtime Protection
-- `FilesystemGuard`: Validates file operations against authorized workspace roots, normalizes paths to prevent `../` traversal, and blocks access to sensitive system paths (`.ssh`, `.aws`, `.env`, `/etc/passwd`).
-- `NetworkGuard`: Validates network endpoints prior to connection. Enforces domain allowlists and blocks loopback, private RFC-1918 subnets, and cloud instance metadata (AWS/GCP/Azure 169.254.169.254).
-- `SecretGuard`: Identifies high-entropy API keys, JWTs, private keys, and passwords across input/output channels and automatically redacts them.
-- `CommandGuard`: Parses shell commands before execution to detect command chaining (`&&`, `;`, `|`), reverse shells, dangerous flags, and unapproved binaries.
-- `DownloadGuard`: Analyzes downloaded files via magic numbers (file signature headers) and guards against archive directory traversal (Zip Slip).
-
-### 2.4 Governance & Remediation
-- `ApprovalEngine`: Coordinates human-in-the-loop approvals for sensitive operations (financial, data deletion, credential changes). Uses cryptographic tokens with TTL expiration and fail-closed defaults.
-- `RemediationEngine`: Validates detected misconfigurations and applies safe, transactional fixes with snapshot backups and automatic rollback on failure.
-- `Dashboard`: Lightweight, local HTTP/WebSocket dashboard protected by cryptographic session tokens.
-- `Reporting`: Formats findings into ANSI terminal tables, JSON, Markdown, HTML, and SARIF v2.1.0.
-
----
-
-## 3. Data Flow for Tool Execution Interception
-
-```
-[Agent Action Request] 
-      │ (e.g. read_file, execute_command, browser_click, mcp_invoke)
-      ▼
-┌──────────────────────────────────────────────┐
-│  AgentShield Interceptor Gate                │
-├──────────────────────────────────────────────┤
-│ 1. Event emitted to EventBus                 │
-│ 2. Parameter normalization & secret redacting│
-│ 3. Target risk assessment                    │
-└──────┬───────────────────────────────────────┘
-       │
-       ├───► [High-Risk Action? (Financial, Deletion, Privileged)]
-       │         │
-       │         ▼
-       │     [Approval Engine] ──(Rejected/Timed Out)──► BLOCK & AUDIT
-       │         │ (Approved)
-       │         ▼
-       ├───► [Guard Evaluation] (Filesystem, Network, Browser, Command)
-       │         │
-       │         ├───(Violation Detected)─────────────► BLOCK & AUDIT
-       │         │
-       │         └───(All Checks Passed)──────────────► EXECUTE SAFELY
-       │                                                     │
-       └─────────────────────────────────────────────────────┴──► Record in Audit Log
-```
-
----
-
-## 4. Performance & Reliability Guarantees
-- **Zero-Dependency Runtime Core**: Fast startup (< 50ms) using native Node.js APIs without external binary dependencies.
-- **Microsecond Policy Checks**: In-memory rule evaluation completes in < 5ms per event.
-- **Fail-Closed Default**: In the event of an unhandled runtime error, the engine defaults to blocking the requested operation.
+### 2.3 Governance & Tooling
+- `ApprovalEngine`: Requires explicit host `ApprovalAuthenticator`, recursive canonical JSON parameter/actor/reason binding, timing-safe comparison, atomic single-use consumption, cancellation, and optional HMAC-authenticated persistence that downgrades `APPROVED` to `PENDING` on restart.
+- `RemediationEngine`: Safely appends `.env` ignore entries with workspace-confined backup/rollback while leaving `.env` and MCP secret findings `ACTION_REQUIRED`.
+- `DashboardServer`: Localhost-only server with timing-safe token auth, 30-minute TTL, revocation, CSRF protection, strict `Host` validation, and HTML escaping.
+- `WorkspaceScanner` & `SecurityReporter`: Bounded static scanning with honest `scannersActive` / `scannersUnavailable` reporting and redacted JSON, SARIF 2.1.0, Markdown, and ANSI outputs.

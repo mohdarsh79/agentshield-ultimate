@@ -29,6 +29,9 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
+      - name: Dependency Vulnerability Audit
+        run: npm audit --audit-level=moderate
+
       - name: Static Code Analysis & Linter
         run: npm run lint
 
@@ -40,3 +43,6 @@ jobs:
 
       - name: Run Test Suite & Adversarial Benchmarks
         run: npm test
+
+      - name: Verify Package Contents
+        run: npm pack --dry-run

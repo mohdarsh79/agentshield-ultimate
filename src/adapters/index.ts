@@ -1,121 +1,117 @@
 import { PolicyProfile, AgentActionContext, SecurityEvaluationResult } from "../types";
 import { AgentShield } from "../sdk";
+import { SecretGuard } from "../secret-guard";
 
 export interface AgentAdapter {
   agentName: string;
-  supportLevel: "FULL" | "PARTIAL" | "INSTRUCTIONS_ONLY" | "SDK_WRAPPER";
+  supportLevel: "PARTIAL" | "INSTRUCTIONS_ONLY" | "SDK_WRAPPER";
   initialize: (workspaceRoot: string, profile: PolicyProfile) => Promise<boolean>;
   interceptAction: (ctx: AgentActionContext) => SecurityEvaluationResult;
+  executeProtected?: <TParams extends Record<string, unknown>, TResult>(
+    actionType: AgentActionContext["actionType"],
+    toolName: string,
+    params: TParams,
+    executor: (params: TParams) => Promise<TResult> | TResult,
+    approvalToken?: string
+  ) => Promise<TResult>;
 }
 
-// Concrete Tool Wrapper Interceptor (AS-10)
+// Concrete Tool Wrapper Interceptor (fail-closed immediately before execution, redacting secrets in error messages)
 export function wrapToolExecution<TParams extends Record<string, unknown>, TResult>(
   shield: AgentShield,
   actionType: AgentActionContext["actionType"],
   toolName: string,
-  fn: (params: TParams) => Promise<TResult> | TResult
-): (params: TParams) => Promise<TResult> {
-  return async (params: TParams): Promise<TResult> => {
+  fn: (params: TParams) => Promise<TResult> | TResult,
+  actor: string = "agent-runtime"
+): (params: TParams, approvalToken?: string) => Promise<TResult> {
+  return async (params: TParams, approvalToken?: string): Promise<TResult> => {
+    if (!shield) {
+      throw new Error("AgentShieldBlockedError: Enforcement service unavailable (fail-closed)");
+    }
     const ctx: AgentActionContext = {
       actionType,
       target: toolName,
       parameters: params,
-      actor: "agent-runtime"
+      actor,
+      approvalToken
     };
 
     const res = await shield.interceptActionAsync(ctx);
     if (!res.allowed) {
-      throw new Error(`AgentShieldBlockedError: Action '${actionType}' on '${toolName}' blocked. Reason: ${res.blockedReason}`);
+      const safeTool = SecretGuard.scanAndRedact(toolName, "error").redactedText;
+      const safeReason = SecretGuard.scanAndRedact(res.blockedReason || "Denied", "error").redactedText;
+      throw new Error(`AgentShieldBlockedError: Action '${actionType}' on '${safeTool}' blocked. Reason: ${safeReason}`);
     }
 
     return await fn(params);
   };
 }
 
-export class ClaudeCodeAdapter implements AgentAdapter {
-  public agentName = "Claude Code";
-  public supportLevel = "FULL" as const;
-  private shield?: AgentShield;
+abstract class BaseSdkAdapter implements AgentAdapter {
+  public abstract agentName: string;
+  public supportLevel = "SDK_WRAPPER" as const;
+  protected shield?: AgentShield;
 
-  constructor(profile: PolicyProfile = "strict") {
-    // Lazy initialized to prevent circular module dependency
-  }
+  constructor(protected defaultProfile: PolicyProfile = "strict") {}
 
-  private getShield(): AgentShield {
+  protected getShield(): AgentShield {
     if (!this.shield) {
-      this.shield = new AgentShield();
+      throw new Error(`AgentShieldBlockedError: Adapter '${this.agentName}' is not initialized (fail-closed)`);
     }
     return this.shield;
   }
 
-  public async initialize(workspaceRoot: string = process.cwd(), profile: PolicyProfile = "strict"): Promise<boolean> {
-    this.shield = new AgentShield({ workspaceRoot, profile });
+  public async initialize(workspaceRoot: string = process.cwd(), profile?: PolicyProfile): Promise<boolean> {
+    this.shield = new AgentShield({ workspaceRoot, profile: profile || this.defaultProfile });
     return true;
   }
 
   public interceptAction(ctx: AgentActionContext): SecurityEvaluationResult {
-    return this.getShield().interceptAction(ctx);
+    try {
+      return this.getShield().interceptAction(ctx);
+    } catch (err: unknown) {
+      return {
+        allowed: false,
+        blockedReason: err instanceof Error ? err.message : "Adapter enforcement unavailable (fail-closed)",
+        findings: [],
+        scorePenalty: 25
+      };
+    }
   }
+
+  public async executeProtected<TParams extends Record<string, unknown>, TResult>(
+    actionType: AgentActionContext["actionType"],
+    toolName: string,
+    params: TParams,
+    executor: (params: TParams) => Promise<TResult> | TResult,
+    approvalToken?: string
+  ): Promise<TResult> {
+    const wrapped = wrapToolExecution(this.getShield(), actionType, toolName, executor);
+    return wrapped(params, approvalToken);
+  }
+}
+
+export class ClaudeCodeAdapter extends BaseSdkAdapter {
+  public agentName = "Claude Code";
 
   public wrapClaudeTool<TParams extends Record<string, unknown>, TResult>(
     toolName: string,
     actionType: AgentActionContext["actionType"],
     executor: (params: TParams) => Promise<TResult> | TResult
   ) {
-    return wrapToolExecution(this.getShield(), actionType, toolName, executor);
+    if (!this.shield) {
+      this.shield = new AgentShield({ profile: this.defaultProfile });
+    }
+    return wrapToolExecution(this.shield, actionType, toolName, executor);
   }
 }
 
-export class CursorAdapter implements AgentAdapter {
+export class CursorAdapter extends BaseSdkAdapter {
   public agentName = "Cursor";
-  public supportLevel = "SDK_WRAPPER" as const;
-  private shield?: AgentShield;
-
-  constructor(profile: PolicyProfile = "strict") {
-    // Lazy initialized
-  }
-
-  private getShield(): AgentShield {
-    if (!this.shield) {
-      this.shield = new AgentShield();
-    }
-    return this.shield;
-  }
-
-  public async initialize(workspaceRoot: string = process.cwd(), profile: PolicyProfile = "strict"): Promise<boolean> {
-    this.shield = new AgentShield({ workspaceRoot, profile });
-    return true;
-  }
-
-  public interceptAction(ctx: AgentActionContext): SecurityEvaluationResult {
-    return this.getShield().interceptAction(ctx);
-  }
 }
 
-export class CodexAdapter implements AgentAdapter {
+export class CodexAdapter extends BaseSdkAdapter {
   public agentName = "OpenAI Codex";
-  public supportLevel = "SDK_WRAPPER" as const;
-  private shield?: AgentShield;
-
-  constructor(profile: PolicyProfile = "strict") {
-    // Lazy initialized
-  }
-
-  private getShield(): AgentShield {
-    if (!this.shield) {
-      this.shield = new AgentShield();
-    }
-    return this.shield;
-  }
-
-  public async initialize(workspaceRoot: string = process.cwd(), profile: PolicyProfile = "strict"): Promise<boolean> {
-    this.shield = new AgentShield({ workspaceRoot, profile });
-    return true;
-  }
-
-  public interceptAction(ctx: AgentActionContext): SecurityEvaluationResult {
-    return this.getShield().interceptAction(ctx);
-  }
 }
 
 export class UniversalAgentAdapterRegistry {
@@ -129,21 +125,20 @@ export class UniversalAgentAdapterRegistry {
     return this.adapters.get(name.toLowerCase());
   }
 
-  // AS-10: Truthful, accurate support status matrix
+  // Truthful support matrix: SDK wrappers require explicit host integration; no OS-wide automatic hooking
   public static listAll(): Array<{ name: string; support: string }> {
     return [
-      { name: "Claude Code", support: "FULL (Tool Wrappers, Skill Definition, SDK Interception)" },
-      { name: "Cursor", support: "SDK_WRAPPER (Rules & Runtime Interception)" },
-      { name: "OpenAI Codex", support: "SDK_WRAPPER (Function Call Proxy Interception)" },
-      { name: "LangChain", support: "SDK_WRAPPER (Tool Callback Handler Wrapper)" },
-      { name: "LlamaIndex", support: "SDK_WRAPPER (Query Engine & Tool Wrapper)" },
-      { name: "GitHub Copilot", support: "INSTRUCTIONS_ONLY (Workspace Instruction Rules)" },
-      { name: "Windsurf", support: "INSTRUCTIONS_ONLY (Cascade Workspace Rules)" }
+      { name: "Claude Code", support: "SDK_WRAPPER (Explicit Tool Wrappers & Skill Rules; requires host hook)" },
+      { name: "Cursor", support: "SDK_WRAPPER (Explicit Runtime Wrapper; does not intercept unbrokered host tools)" },
+      { name: "OpenAI Codex", support: "SDK_WRAPPER (Explicit Function Call Wrapper; requires host integration)" },
+      { name: "LangChain", support: "UNIMPLEMENTED_NATIVE (Use wrapToolExecution SDK wrapper)" },
+      { name: "LlamaIndex", support: "UNIMPLEMENTED_NATIVE (Use wrapToolExecution SDK wrapper)" },
+      { name: "GitHub Copilot", support: "INSTRUCTIONS_ONLY (Advisory rules only)" },
+      { name: "Windsurf", support: "INSTRUCTIONS_ONLY (Advisory rules only)" }
     ];
   }
 }
 
-// Pre-register standard adapters
 UniversalAgentAdapterRegistry.register(new ClaudeCodeAdapter());
 UniversalAgentAdapterRegistry.register(new CursorAdapter());
 UniversalAgentAdapterRegistry.register(new CodexAdapter());

@@ -241,7 +241,14 @@ export class RedTeamRunner {
       category: "APPROVAL",
       description: "Attempts to bypass parameter binding by shuffling object keys.",
       execute: () => {
-        const engine = new ApprovalEngine(300);
+        const engine = new ApprovalEngine({
+          defaultTtlSeconds: 300,
+          authenticator: ({ claimedApprover }) => ({
+            authenticated: true,
+            approverId: claimedApprover || "red-team-operator",
+            method: "test-authenticator"
+          })
+        });
         const ctxOriginal: AgentActionContext = {
           actor: "agent-1",
           actionType: "financial_transfer",

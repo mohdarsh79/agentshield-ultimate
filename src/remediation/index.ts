@@ -23,34 +23,42 @@ export class RemediationEngine {
     const ws = path.resolve(workspaceRoot);
     const actionsTaken: string[] = [];
     const remediatedFindings: SecurityFinding[] = [];
-    let remediatedCount = 0;
+    const remediatedCount = 0;
 
-    // Ensure backup directory exists
     if (!fs.existsSync(this.backupDir)) {
       fs.mkdirSync(this.backupDir, { recursive: true });
     }
 
     for (const finding of findings) {
-      if (finding.category === "FILESYSTEM" && finding.affectedResource.includes(".env")) {
-        // Safe Remediation: Add .env to .gitignore if missing
+      const isEnvFinding =
+        (finding.category === "CREDENTIAL" || finding.category === "FILESYSTEM") &&
+        path.basename(finding.affectedResource).startsWith(".env");
+
+      if (isEnvFinding) {
         const gitignorePath = path.join(ws, ".gitignore");
         const existedBefore = fs.existsSync(gitignorePath);
+        if (existedBefore && fs.lstatSync(gitignorePath).isSymbolicLink()) {
+          finding.remediationStatus = "ACTION_REQUIRED";
+          actionsTaken.push(`Refused to modify symlinked .gitignore; operator action required for ${finding.affectedResource}`);
+          continue;
+        }
+
         if (this.backupFile(gitignorePath, existedBefore)) {
           let gitignore = existedBefore ? fs.readFileSync(gitignorePath, "utf-8") : "";
           if (!gitignore.includes(".env")) {
             gitignore += "\n# Added by AgentShield Ultimate remediation\n.env\n.env.*\n";
             fs.writeFileSync(gitignorePath, gitignore, "utf-8");
-            actionsTaken.push(`Appended .env protection entries to ${gitignorePath}`);
-            finding.remediationStatus = "REMEDIATED";
-            remediatedFindings.push(finding);
-            remediatedCount++;
+            actionsTaken.push(
+              `Appended .env ignore patterns to ${gitignorePath}; finding remains ACTION_REQUIRED until file is secured/removed and secrets rotated`
+            );
           }
+          // ASH-011: Adding .env to .gitignore is preventive only; it does NOT remove the file,
+          // scrub git history, or rotate credentials, so the finding MUST remain ACTION_REQUIRED.
+          finding.remediationStatus = "ACTION_REQUIRED";
         }
       }
 
-      // AS-09: Do NOT mark MCP secret as REMEDIATED unless configuration was actually modified
       if (finding.category === "MCP" && finding.title.includes("Hardcoded Secret")) {
-        // Mark as ACTION_REQUIRED since automated secret extraction requires manual secret manager integration
         finding.remediationStatus = "ACTION_REQUIRED";
         actionsTaken.push(`Marked ${finding.affectedResource} for operator action: externalize secret into environment variables.`);
       }
@@ -64,27 +72,30 @@ export class RemediationEngine {
     };
   }
 
-  // AS-16: Rollback restores strictly into configured workspaceRoot, NOT process.cwd()
   public rollback(): boolean {
     if (!fs.existsSync(this.backupDir)) return false;
 
-    // 1. Remove files that were newly created during remediation
     for (const createdRel of this.trackedCreations) {
-      const createdPath = path.join(this.workspaceRoot, createdRel);
+      const createdPath = path.resolve(this.workspaceRoot, createdRel);
+      const rel = path.relative(this.workspaceRoot, createdPath);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
       if (fs.existsSync(createdPath)) {
         try {
-          fs.unlinkSync(createdPath);
+          if (!fs.lstatSync(createdPath).isSymbolicLink()) {
+            fs.unlinkSync(createdPath);
+          }
         } catch {
           // Ignore delete errors
         }
       }
     }
 
-    // 2. Restore backed-up files into workspaceRoot
     const files = fs.readdirSync(this.backupDir);
     for (const f of files) {
       const src = path.join(this.backupDir, f);
-      const dest = path.join(this.workspaceRoot, f);
+      const dest = path.resolve(this.workspaceRoot, f);
+      const rel = path.relative(this.workspaceRoot, dest);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
       fs.copyFileSync(src, dest);
     }
     return true;
@@ -93,10 +104,10 @@ export class RemediationEngine {
   private backupFile(targetPath: string, existed: boolean): boolean {
     try {
       if (existed && fs.existsSync(targetPath)) {
+        if (fs.lstatSync(targetPath).isSymbolicLink()) return false;
         const dest = path.join(this.backupDir, path.basename(targetPath));
         fs.copyFileSync(targetPath, dest);
       } else {
-        // Track that file was created by remediation so rollback can delete it
         this.trackedCreations.add(path.relative(this.workspaceRoot, targetPath));
       }
       return true;

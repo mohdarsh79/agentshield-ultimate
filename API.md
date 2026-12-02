@@ -2,27 +2,35 @@
 
 ## Class: `AgentShield`
 
-Main entry point for programmatic agent security enforcement.
-
 ```typescript
 import { AgentShield } from "agentshield-ultimate";
 
 const shield = new AgentShield({
-  profile: "strict", // "strict" | "balanced" | "dev"
-  workspaceRoot: process.cwd()
+  profile: "strict",
+  workspaceRoot: process.cwd(),
+  approvalAuthenticator: async ({ requestId, actor, actionType, target, approved }) => ({
+    authenticated: true,
+    approverId: "verified-operator@example.com",
+    method: "sso"
+  })
 });
 ```
 
-### Methods
+### Core Methods
+- `interceptAction(ctx)`: Synchronous guard + policy + approval evaluation (denies hostname `network_request` URLs synchronously).
+- `interceptActionAsync(ctx)`: Asynchronous evaluation with controlled DNS resolution for `network_request`.
+- `readFileProtected(actor, targetPath, approvalToken?)`: Policy-gated `SafeFileBroker.readFile`.
+- `writeFileProtected(actor, targetPath, content, approvalToken?)`: Policy-gated `SafeFileBroker.writeFile`.
+- `fetchProtected(actor, url, options?, approvalToken?)`: Policy-gated `NetworkGuard.executePinnedRequest` with socket-level IP pinning and redirect revalidation.
+- `executeCommandProtected(req, approvalToken?)`: Policy-gated `CommandGuard.executeSafeCommand` (`shell: false`, executable allowlist).
+- `scanPrompt(text, contextName?)`: `PromptGuard.scan` (1 MiB limit).
+- `scanSecret(text, resourceName?)`: `SecretGuard.scanAndRedact` (10 MiB limit).
+- `scanWorkspace()`: `WorkspaceScanner.scan` returning `SecurityScoreReport` with `coverage` and `assurance`.
 
-#### `interceptAction(ctx: AgentActionContext): SecurityEvaluationResult`
-Synchronously evaluates an agent action against all guards (filesystem, browser, command, network, policy rules).
-
-#### `scanPrompt(text: string, source?: string): PromptScanResult`
-Inspects text for prompt injection, jailbreaks, hidden directives, base64 payloads, and unicode evasion.
-
-#### `scanSecrets(text: string, resource?: string): SecretScanResult`
-Scans and redacts 50+ high-entropy tokens and API keys.
-
-#### `scanWorkspace(): SecurityScoreReport`
-Performs an audit of workspace skills, MCP configurations, and dependencies, returning a 0–100 score and letter grade.
+### Additional Exported Security Primitives
+- `SafeFileBroker` (`src/filesystem-guard`)
+- `NetworkGuard.executePinnedRequest` (`src/network-guard`)
+- `CommandGuard.executeSafeCommand` (`src/command-guard`)
+- `PromptGuard.encapsulateUntrusted` (`src/prompt-guard`)
+- `BrowserGuard.evaluateDomSnapshot`, `BrowserGuard.evaluateRedirectChain`, `BrowserGuard.createDomGuardScript` (`src/browser-guard`)
+- `McpRuntimeProxy` (`src/mcp-guard`)

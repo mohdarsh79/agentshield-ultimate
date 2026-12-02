@@ -60,7 +60,14 @@ describe("Security Audit Regression Verification Suite", () => {
   });
 
   test("REG-06: ApprovalEngine handles key reordering with canonical JSON digest", () => {
-    const engine = new ApprovalEngine(300);
+    const engine = new ApprovalEngine({
+      defaultTtlSeconds: 300,
+      authenticator: ({ claimedApprover }) => ({
+        authenticated: true,
+        approverId: claimedApprover || "test-operator",
+        method: "unit-test-auth"
+      })
+    });
     const ctx1 = {
       actionType: "command_execute" as const,
       actor: "agent",

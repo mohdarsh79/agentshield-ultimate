@@ -41,10 +41,11 @@ export interface SecurityEvaluationResult {
   approvalRequest?: unknown;
   findings: SecurityFinding[];
   scorePenalty: number;
+  pinnedAddresses?: string[];
 }
 
 export interface AgentActionContext {
-  actionType: "file_read" | "file_write" | "file_delete" | "command_execute" | "browser_click" | "browser_navigate" | "network_request" | "mcp_tool_call" | "download" | "financial_transfer" | string;
+  actionType: "file_read" | "file_write" | "file_delete" | "command_execute" | "browser_click" | "browser_navigate" | "browser_fill_form" | "network_request" | "mcp_tool_call" | "download" | "financial_transfer" | string;
   actor: string;
   target: string;
   parameters?: Record<string, unknown>;
@@ -61,6 +62,25 @@ export interface PolicyRule {
   evaluate: (ctx: AgentActionContext) => { matched: boolean; details?: string };
 }
 
+export interface ScanCoverageInfo {
+  filesInspected: number;
+  filesSkipped: number;
+  durationMs: number;
+  scannersActive: string[];
+  scannersUnavailable?: string[];
+}
+
+export interface AssuranceAssessment {
+  overallAssurance: "UNVERIFIED" | "PARTIAL_STATIC" | "HARDENED_RUNTIME";
+  detectionCoverage: number;
+  enforcementCoverage: string[];
+  unverifiedCapabilities: string[];
+  deduplicatedFindings: number;
+  rawFindings: number;
+  actionRequiredCount: number;
+  coveragePenaltyApplied: number;
+}
+
 export interface SecurityScoreReport {
   timestamp: string;
   score: number;
@@ -70,19 +90,45 @@ export interface SecurityScoreReport {
   bySeverity: Record<Severity, number>;
   byCategory: Record<SecurityCategory, number>;
   categoryScores?: Record<SecurityCategory, number>;
-  coverage?: {
-    filesInspected: number;
-    filesSkipped: number;
-    durationMs: number;
-    scannersActive: string[];
-  };
+  coverage?: ScanCoverageInfo;
+  assurance?: AssuranceAssessment;
 }
+
+export interface ApprovalAuthenticatorContext {
+  requestId: string;
+  actor: string;
+  actionType: string;
+  target: string;
+  parametersHash: string;
+  reason: string;
+  approved: boolean;
+  claimedApprover?: string;
+  credential?: unknown;
+}
+
+export interface ApprovalAuthenticationResult {
+  authenticated: boolean;
+  approverId: string;
+  method?: string;
+  reason?: string;
+}
+
+export type ApprovalAuthenticator = (
+  ctx: ApprovalAuthenticatorContext
+) => ApprovalAuthenticationResult | Promise<ApprovalAuthenticationResult>;
 
 export interface AgentShieldConfig {
   workspaceRoot?: string;
   auditLogPath?: string;
+  auditHmacKey?: string | Buffer;
+  auditFailClosed?: boolean;
   profile?: PolicyProfile;
   defaultApprovalTtlSeconds?: number;
+  approvalAuthenticator?: ApprovalAuthenticator;
+  approvalPersistencePath?: string;
+  approvalHmacKey?: string | Buffer;
+  allowedExecutables?: string[];
+  maxDownloadBytes?: number;
 }
 
 export type CategoryScores = Record<SecurityCategory, number>;

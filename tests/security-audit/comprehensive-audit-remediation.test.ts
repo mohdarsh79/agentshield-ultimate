@@ -80,7 +80,16 @@ describe("AgentShield Comprehensive Audit Remediation Verification (AS-01 to AS-
   // AS-05: Human approval lifecycle, one-time token consumption, and replay prevention
   it("AS-05: SDK generates approval request, resolves it, and prevents token replay", () => {
     const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "as05-ws-"));
-    const shield = new AgentShield({ workspaceRoot: tmpWs, profile: "strict" });
+    const shield = new AgentShield({
+      workspaceRoot: tmpWs,
+      auditLogPath: path.join(tmpWs, "audit.jsonl"),
+      profile: "strict",
+      approvalAuthenticator: ({ claimedApprover }) => ({
+        authenticated: Boolean(claimedApprover),
+        approverId: claimedApprover || "",
+        method: "test-authenticator"
+      })
+    });
 
     const ctx = {
       actionType: "command_execute" as const,

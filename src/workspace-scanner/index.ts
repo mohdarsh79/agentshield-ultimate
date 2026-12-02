@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import { SecurityFinding, SecurityScoreReport } from "../types";
+import { SecurityFinding, SecurityScoreReport, ScanCoverageInfo } from "../types";
 import { SkillScanner } from "../skill-scanner";
 import { McpGuard } from "../mcp-guard";
 import { DownloadGuard } from "../download-guard";
@@ -11,6 +11,7 @@ import { RiskEngine } from "../core/risk-engine";
 export interface WorkspaceScanOptions {
   maxDepth?: number;
   maxFileSizeMb?: number;
+  maxFiles?: number;
   skipHidden?: boolean;
 }
 
@@ -44,16 +45,18 @@ export class WorkspaceScanner {
     const startTime = performance.now();
     const findings: SecurityFinding[] = [];
     const maxDepth = options.maxDepth ?? 10;
+    const maxFiles = options.maxFiles ?? 10000;
     const maxFileSizeBytes = (options.maxFileSizeMb ?? 5) * 1024 * 1024;
 
     let filesInspected = 0;
     let filesSkipped = 0;
+    let scriptFilesInspected = 0;
 
     // 1. Skill Scanner
     const skillRes = SkillScanner.scanDirectory(workspaceRoot);
     findings.push(...skillRes.findings);
 
-    // 2. MCP Configurations Audit (.mcp.json, mcp-servers.json, claude_desktop_config.json)
+    // 2. MCP Configurations Audit
     const mcpCandidateFiles = [
       path.join(workspaceRoot, ".mcp.json"),
       path.join(workspaceRoot, "mcp-servers.json"),
@@ -72,9 +75,9 @@ export class WorkspaceScanner {
       findings.push(...DownloadGuard.auditPackageJson(pkgPath));
     }
 
-    // 4. Recursive Workspace Traversal (Secret Detection, Sensitive Files, Shell Scripts)
+    // 4. Recursive Workspace Traversal (bounded depth, bounded file count, no symlink following)
     const walk = (dir: string, depth: number) => {
-      if (depth > maxDepth) return;
+      if (depth > maxDepth || filesInspected >= maxFiles) return;
 
       let entries: fs.Dirent[] = [];
       try {
@@ -84,7 +87,17 @@ export class WorkspaceScanner {
       }
 
       for (const entry of entries) {
+        if (filesInspected >= maxFiles) {
+          filesSkipped++;
+          continue;
+        }
         const fullPath = path.join(dir, entry.name);
+
+        // Refuse to follow symlinks during traversal to avoid workspace loops or escapes
+        if (entry.isSymbolicLink()) {
+          filesSkipped++;
+          continue;
+        }
 
         if (entry.isDirectory()) {
           if (this.IGNORED_DIRS.has(entry.name)) {
@@ -99,7 +112,6 @@ export class WorkspaceScanner {
             continue;
           }
 
-          // Check for exposed credential / .env files
           if (entry.name.startsWith(".env") || entry.name.includes("id_rsa") || entry.name.includes("credentials.json")) {
             findings.push({
               id: `FIND-WS-SENS-${Date.now().toString(36)}-${filesInspected}`,
@@ -110,7 +122,7 @@ export class WorkspaceScanner {
               evidence: `Sensitive environment or credential file present in workspace: ${path.relative(workspaceRoot, fullPath)}`,
               affectedResource: fullPath,
               impact: "Accidental commit or agent exfiltration of active API tokens and credentials.",
-              mitigation: "Add sensitive file to .gitignore and use environment secret managers.",
+              mitigation: "Add sensitive file to .gitignore, remove from repo/history, and rotate secrets.",
               standardReference: "CWE-200 / OWASP-LLM02",
               remediationStatus: "OPEN",
               timestamp: new Date().toISOString()
@@ -118,26 +130,27 @@ export class WorkspaceScanner {
           }
 
           try {
-            const stat = fs.statSync(fullPath);
-            if (stat.size > maxFileSizeBytes) {
+            const stat = fs.lstatSync(fullPath);
+            if (!stat.isFile() || stat.size > maxFileSizeBytes) {
               filesSkipped++;
               continue;
             }
 
-            // Inspect text files for hardcoded secrets and dangerous script commands
-            // Exclude reports, test output, and node_modules
-            const rel = path.relative(workspaceRoot, fullPath);
-            const isDocOrAudit = rel.startsWith("security-audit") || rel.startsWith("docs") || rel.includes(".test.") || rel.endsWith(".md");
+            const rel = path.relative(workspaceRoot, fullPath).replace(/\\/g, "/");
+            const isDocOrAudit =
+              rel.startsWith("security-audit/") ||
+              rel.startsWith("docs/") ||
+              rel.includes(".test.") ||
+              rel.endsWith(".md");
 
             if (!isDocOrAudit) {
               const content = fs.readFileSync(fullPath, "utf-8");
 
-              // Secret scanning
               const secretRes = SecretGuard.scanAndRedact(content, fullPath);
               findings.push(...secretRes.findings);
 
-              // Script / Command audit for shell files
               if (this.SHELL_SCRIPT_EXTENSIONS.has(ext)) {
+                scriptFilesInspected++;
                 this.auditScriptFile(fullPath, content, findings);
               }
             }
@@ -152,25 +165,48 @@ export class WorkspaceScanner {
 
     walk(workspaceRoot, 0);
 
-    const report = RiskEngine.calculateReport(findings);
     const durationMs = Math.round(performance.now() - startTime);
 
-    report.coverage = {
+    // Truthfully list ONLY the scanners actually invoked during static workspace scan
+    const scannersActive = ["SkillScanner", "McpGuard", "DownloadGuard", "SecretGuard", "CommandGuard", "RiskEngine"];
+
+    const coverage: ScanCoverageInfo = {
       filesInspected,
       filesSkipped,
       durationMs,
-      scannersActive: ["SkillScanner", "McpGuard", "DownloadGuard", "SecretGuard", "CommandGuard", "FilesystemGuard"]
+      scannersActive,
+      scannersUnavailable: [
+        "FilesystemGuard (runtime interception only)",
+        "NetworkGuard (runtime egress only)",
+        "BrowserGuard (runtime/DOM interception only)"
+      ]
     };
 
-    return report;
+    return RiskEngine.calculateReport(findings, coverage);
   }
 
   private static auditScriptFile(filePath: string, content: string, findings: SecurityFinding[]): void {
+    const lines = content.split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#") || line.startsWith("REM ")) continue;
+      const evalRes = CommandGuard.evaluateCommand({
+        actor: "workspace-scanner",
+        actionType: "command_execute",
+        target: line,
+        parameters: { command: line }
+      });
+      if (!evalRes.allowed) {
+        for (const f of evalRes.findings) {
+          findings.push({
+            ...f,
+            affectedResource: filePath,
+            title: `Dangerous Command in Workspace Script: ${f.title}`
+          });
+        }
+      }
+    }
     const dangerousPatterns = [
-      { pattern: /curl\s+.*\|\s*(ba)?sh/i, title: "Remote Script Piped to Shell", severity: "CRITICAL" as const },
-      { pattern: /wget\s+.*\|\s*(ba)?sh/i, title: "Remote Script Piped to Shell", severity: "CRITICAL" as const },
-      { pattern: /rm\s+-rf\s+(\/|~|\$HOME|\*)/i, title: "Destructive Root/Home Directory Deletion", severity: "CRITICAL" as const },
-      { pattern: /nc\s+-[el].*\/(ba)?sh/i, title: "Netcat Reverse Shell Execution", severity: "CRITICAL" as const },
       { pattern: /chmod\s+777\b/i, title: "Dangerous Overly Permissive File Permissions", severity: "HIGH" as const }
     ];
 

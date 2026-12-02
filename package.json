@@ -1,11 +1,11 @@
 {
   "name": "agentshield-ultimate",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Universal Zero-Trust AI Agent Security Framework: Runtime Enforcement, Skill Scanning, Browser Guard, MCP Protection, and Cryptographic Approvals",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
   "bin": {
-    "agentshield": "./dist/src/cli/index.js"
+    "agentshield": "dist/src/cli/index.js"
   },
   "exports": {
     ".": {
@@ -87,7 +87,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "node --test dist/tests/**/*.test.js",
+    "test": "npm run build && node --test dist/tests/**/*.test.js",
     "lint": "node scripts/lint.js",
     "clean": "node -e \"const fs = require('fs'); if (fs.existsSync('dist')) fs.rmSync('dist', { recursive: true, force: true });\"",
     "start": "node dist/src/cli/index.js",

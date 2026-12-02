@@ -1,0 +1,17 @@
+# AgentShield Ultimate — Remediation Report
+
+**Audit date:** 2026-11-25  
+**Status:** All 20 `ASH-001`–`ASH-020` defects, 6 reliability/reporting defects, and P0/P1/P2 engineering upgrades implemented and verified (`85/85` tests passing across `11` suites).
+
+## Summary of Implemented Remediations
+
+| Area | Implemented Changes | Source File(s) |
+|---|---|---|
+| **Mandatory Policy & Adapters** | Default-deny unknown `actionType`s; ignore caller bypass parameters; fail-closed uninitialized adapters; truthful `SDK_WRAPPER` / `INSTRUCTIONS_ONLY` status | `src/core/policy-engine.ts`, `src/sdk/index.ts`, `src/adapters/index.ts` |
+| **Approval Lifecycle (`ASH-001`–`004`)** | Removed workspace `approvals.json` auto-load; recursive canonical JSON digest binding actor/action/target/params/reason; timing-safe comparisons; mandatory host `ApprovalAuthenticator` (sync + async); single-use atomic consumption + cancellation; out-of-band `>= 32`-byte HMAC persistence with `APPROVED` -> `PENDING` downgrade on restart | `src/approval-engine/index.ts`, `src/types/index.ts` |
+| **Filesystem Isolation (`ASH-005`)** | Segment-by-segment `lstatSync` traversal catching dangling symlinks; fail-closed error handling; null-byte, UNC, Windows ADS, and `.agentshield` tamper blocks; `SafeFileBroker` with `O_NOFOLLOW` and `lstat`/`fstat` inode matching | `src/filesystem-guard/index.ts` |
+| **Network & Socket Pinning (`ASH-006`, `007`, `020`)** | Sync hostname denial; fail-closed DNS with timeout; comprehensive IPv4/IPv6/mapped-IPv6/CGNAT/multicast/reserved checks; `executePinnedRequest` pinning validated IP to socket (`lookup` + `socket.remoteAddress` verification), preserving TLS SNI/cert validation, and revalidating every redirect hop | `src/network-guard/index.ts` |
+| **Safe Command Execution (`ASH-009`)** | Combined/separated/long destructive flags + Windows/PowerShell rules; `executeSafeCommand` with `shell: false`, explicit executable allowlist, blocked shell/script extensions, interpreter flag restrictions, `cwd` confinement, sanitized `env`, and timeouts | `src/command-guard/index.ts` |
+| **Prompt & Secret Defense** | Cyrillic/Greek homoglyph normalization, Base64 prompt override decoding, fake system markers, quoted-educational separation, `encapsulateUntrusted` nonce envelopes, 1 MiB cap; 18 secret patterns + entropy detection, 10 MiB cap, redaction in `AuditLogger` & `SecurityReporter` | `src/prompt-guard/index.ts`, `src/secret-guard/index.ts`, `src/reporting/index.ts` |
+| **Browser & MCP (`ASH-012`–`014`)** | Click `href` validation; DOM snapshot & redirect chain evaluators; `createDomGuardScript()`; exact URL hostname loopback checks; malformed MCP JSON reporting; `McpRuntimeProxy` tool quarantine & schema/argument enforcement | `src/browser-guard/index.ts`, `src/mcp-guard/index.ts` |
+| **Audit, Risk, Dashboard & Supply Chain (`ASH-008`, `010`, `011`, `015`–`019`)** | Keyed `HMAC_SHA256` audit mode & `authenticated` status; coverage-aware `RiskEngine` & `AssuranceAssessment`; `.env` `ACTION_REQUIRED` status; Dashboard safe cookies, 30m TTL, revocation, CSRF; Download 50 MiB cap & `prepare`/malformed `package.json` checks; CLI atomic symlink-safe config writes & `init` preservation; `npm test` build-first script; CI dependency/pack checks | `src/core/audit-logger.ts`, `src/core/risk-engine.ts`, `src/remediation/index.ts`, `src/dashboard/index.ts`, `src/download-guard/index.ts`, `src/workspace-scanner/index.ts`, `src/cli/index.ts`, `package.json`, `.github/workflows/ci.yml` |

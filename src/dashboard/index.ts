@@ -3,13 +3,23 @@ import * as crypto from "crypto";
 import { SecurityScoreReport } from "../types";
 import { AuditLogger } from "../core/audit-logger";
 
+export interface DashboardOptions {
+  sessionTtlMs?: number;
+}
+
 export interface DashboardInstance {
   server: http.Server;
   port: number;
   authToken: string;
+  csrfToken: string;
+  expiresAt: number;
   url: string;
+  revokeSession: () => void;
   stop: () => Promise<void>;
 }
+
+const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const ALLOWED_LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
 function escapeHtml(unsafe: string): string {
   return String(unsafe)
@@ -20,53 +30,100 @@ function escapeHtml(unsafe: string): string {
     .replace(/'/g, "&#039;");
 }
 
+// ASH-015: Safely parse malformed percent-encoded cookies without throwing
 function parseCookies(cookieHeader?: string): Record<string, string> {
   const list: Record<string, string> = {};
   if (!cookieHeader) return list;
-  cookieHeader.split(";").forEach((cookie) => {
-    const parts = cookie.split("=");
-    if (parts.length >= 2) {
-      list[parts[0].trim()] = decodeURIComponent(parts.slice(1).join("=").trim());
+  for (const cookie of cookieHeader.split(";")) {
+    const eqIdx = cookie.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = cookie.slice(0, eqIdx).trim();
+    const rawVal = cookie.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      list[key] = decodeURIComponent(rawVal);
+    } catch {
+      // Ignore malformed percent-encoding safely
     }
-  });
+  }
   return list;
+}
+
+function timingSafeTokenEquals(a: string | undefined, b: string): boolean {
+  if (!a || typeof a !== "string") return false;
+  const bufA = Buffer.from(a, "utf-8");
+  const bufB = Buffer.from(b, "utf-8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export class DashboardServer {
   public static start(
-    report: SecurityScoreReport, 
+    report: SecurityScoreReport,
     preferredPort: number = 3840,
-    auditLogger?: AuditLogger
+    auditLogger?: AuditLogger,
+    options: DashboardOptions = {}
   ): Promise<DashboardInstance> {
     return new Promise((resolve, reject) => {
       const authToken = crypto.randomBytes(32).toString("hex");
+      const csrfToken = crypto.randomBytes(24).toString("hex");
+      const sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
+      const expiresAt = Date.now() + sessionTtlMs;
+      let revoked = false;
       const logger = auditLogger || new AuditLogger();
 
       const server = http.createServer((req, res) => {
-        // AS-24: Explicit cache controls preventing credential or dashboard leak
         res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
         res.setHeader("Pragma", "no-cache");
         res.setHeader("Expires", "0");
+        res.setHeader("Referrer-Policy", "no-referrer");
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("X-Frame-Options", "DENY");
         res.setHeader("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'self';");
 
-        // AS-24: Exact Host Header validation
+        const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+        if (fetchSite === "cross-site") {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Forbidden: Cross-site request blocked" }));
+          return;
+        }
+
         const rawHost = req.headers.host || "";
-        const hostname = rawHost.split(":")[0].toLowerCase();
-        if (hostname !== "127.0.0.1" && hostname !== "localhost") {
+        const hostname = rawHost.startsWith("[")
+          ? rawHost.slice(0, rawHost.indexOf("]") + 1).toLowerCase()
+          : rawHost.split(":")[0].toLowerCase();
+
+        if (!ALLOWED_LOCAL_HOSTS.has(hostname)) {
           res.writeHead(403, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "Forbidden: Invalid Host header" }));
           return;
         }
 
-        const reqUrl = new URL(req.url || "/", `http://${req.headers.host}`);
+        let reqUrl: URL;
+        try {
+          reqUrl = new URL(req.url || "/", `http://${req.headers.host}`);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Bad Request: Invalid URL" }));
+          return;
+        }
+
+        // ASH-016: Enforce session TTL & revocation
+        if (revoked || Date.now() > expiresAt) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Unauthorized: Session expired or revoked" }));
+          return;
+        }
+
         const cookies = parseCookies(req.headers.cookie);
-        const queryToken = reqUrl.searchParams.get("token");
+        const queryToken = reqUrl.searchParams.get("token") || undefined;
         const sessionToken = cookies["agentshield_session"];
         const bearerToken = req.headers["authorization"]?.replace(/^Bearer\s+/i, "");
 
-        const isAuthenticated = (sessionToken === authToken) || (bearerToken === authToken) || (queryToken === authToken);
+        const isAuthenticated =
+          timingSafeTokenEquals(sessionToken, authToken) ||
+          timingSafeTokenEquals(bearerToken, authToken) ||
+          timingSafeTokenEquals(queryToken, authToken);
 
         if (!isAuthenticated) {
           res.writeHead(401, { "Content-Type": "application/json" });
@@ -74,9 +131,45 @@ export class DashboardServer {
           return;
         }
 
-        // Set HttpOnly session cookie on authenticated requests if not yet set
+        // CSRF validation for mutating endpoints
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          const origin = req.headers.origin;
+          if (origin) {
+            try {
+              const parsedOrigin = new URL(origin);
+              if (!ALLOWED_LOCAL_HOSTS.has(parsedOrigin.hostname.toLowerCase())) {
+                res.writeHead(403, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: "Forbidden: Cross-origin request rejected" }));
+                return;
+              }
+            } catch {
+              res.writeHead(403, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "Forbidden: Invalid Origin" }));
+              return;
+            }
+          }
+          const headerCsrf = String(req.headers["x-csrf-token"] || "");
+          if (!timingSafeTokenEquals(headerCsrf, csrfToken)) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Forbidden: Invalid or missing X-CSRF-Token" }));
+            return;
+          }
+        }
+
         if (!sessionToken && isAuthenticated) {
-          res.setHeader("Set-Cookie", `agentshield_session=${authToken}; HttpOnly; SameSite=Strict; Path=/`);
+          const maxAgeSec = Math.max(1, Math.floor((expiresAt - Date.now()) / 1000));
+          res.setHeader(
+            "Set-Cookie",
+            `agentshield_session=${authToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`
+          );
+        }
+
+        if (reqUrl.pathname === "/api/logout" && req.method === "POST") {
+          revoked = true;
+          res.setHeader("Set-Cookie", "agentshield_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ revoked: true }));
+          return;
         }
 
         if (reqUrl.pathname === "/api/report") {
@@ -91,7 +184,6 @@ export class DashboardServer {
           return;
         }
 
-        // Render Sanitized Dashboard UI HTML with immediate URL token stripping
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(`<!DOCTYPE html>
 <html lang="en">
@@ -99,7 +191,6 @@ export class DashboardServer {
   <meta charset="UTF-8">
   <title>AgentShield Ultimate Security Dashboard</title>
   <script>
-    // Immediately strip credentials from URL bar & history
     if (window.location.search && window.location.search.includes('token=')) {
       window.history.replaceState({}, document.title, window.location.pathname);
     }
@@ -135,7 +226,7 @@ export class DashboardServer {
         <tr><th>Severity</th><th>Category</th><th>Title</th><th>Resource</th></tr>
       </thead>
       <tbody>
-        ${report.findings.map(f => `<tr>
+        ${report.findings.map((f) => `<tr>
           <td><span class="badge ${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span></td>
           <td>${escapeHtml(f.category)}</td>
           <td><strong>${escapeHtml(f.title)}</strong><br><small style="color:#94a3b8">${escapeHtml(f.evidence)}</small></td>
@@ -148,7 +239,6 @@ export class DashboardServer {
 </html>`);
       });
 
-      // Attach error listener before listen call to reject promise on port bind failure (AS-24)
       server.once("error", (err) => {
         reject(err);
       });
@@ -162,26 +252,34 @@ export class DashboardServer {
           server,
           port: actualPort,
           authToken,
+          csrfToken,
+          expiresAt,
           url,
-          stop: () => new Promise<void>((resStop) => {
-            let stopped = false;
-            const done = () => {
-              if (!stopped) {
-                stopped = true;
-                resStop();
+          revokeSession: () => {
+            revoked = true;
+          },
+          stop: () =>
+            new Promise<void>((resStop) => {
+              let stopped = false;
+              const done = () => {
+                if (!stopped) {
+                  stopped = true;
+                  resStop();
+                }
+              };
+              try {
+                if (typeof (server as any).closeAllConnections === "function") {
+                  (server as any).closeAllConnections();
+                }
+                if (typeof (server as any).closeIdleConnections === "function") {
+                  (server as any).closeIdleConnections();
+                }
+              } catch {
+                // Ignore unsupported Node connection cleanup methods
               }
-            };
-            try {
-              if (typeof (server as any).closeAllConnections === "function") {
-                (server as any).closeAllConnections();
-              }
-              if (typeof (server as any).closeIdleConnections === "function") {
-                (server as any).closeIdleConnections();
-              }
-            } catch {}
-            server.close(() => done());
-            setTimeout(done, 500).unref();
-          })
+              server.close(() => done());
+              setTimeout(done, 500).unref();
+            })
         });
       });
     });

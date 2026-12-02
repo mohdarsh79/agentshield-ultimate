@@ -31,7 +31,14 @@ describe("Engineering Audit Remediation Verification Suite (F-001 to F-010)", ()
 
   // F-002: Human Approval Engine Integrated into Action Execution Gate
   it("F-002: SDK interceptAction halts high-risk action pending human approval, then permits upon valid token", () => {
-    const shield = new AgentShield({ workspaceRoot: process.cwd() });
+    const shield = new AgentShield({
+      workspaceRoot: process.cwd(),
+      approvalAuthenticator: ({ claimedApprover }) => ({
+        authenticated: Boolean(claimedApprover),
+        approverId: claimedApprover || "",
+        method: "test-authenticator"
+      })
+    });
 
     // Financial transfer is a high-risk action in strict profile
     const highRiskAction = {
@@ -120,7 +127,15 @@ describe("Engineering Audit Remediation Verification Suite (F-001 to F-010)", ()
 
   // F-009: Approval Engine Bounded Storage, Eviction & Approver Binding
   it("F-009: ApprovalEngine evicts expired requests, enforces capacity limit, and binds approver identity", () => {
-    const engine = new ApprovalEngine(1, 5); // 1-second TTL, max 5 requests
+    const engine = new ApprovalEngine({
+      defaultTtlSeconds: 1,
+      maxRequests: 5,
+      authenticator: ({ claimedApprover }) => ({
+        authenticated: Boolean(claimedApprover),
+        approverId: claimedApprover || "",
+        method: "test-authenticator"
+      })
+    }); // 1-second TTL, max 5 requests
 
     const ctx = {
       actor: "agent-test",

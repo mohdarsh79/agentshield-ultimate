@@ -2,6 +2,22 @@ import { PolicyProfile, PolicyRule, AgentActionContext, SecurityEvaluationResult
 import { EventBus } from "./event-bus";
 import { AuditLogger } from "./audit-logger";
 
+const VALID_PROFILES: ReadonlySet<string> = new Set(["strict", "balanced", "dev"]);
+
+const KNOWN_ACTION_TYPES: ReadonlySet<string> = new Set([
+  "file_read",
+  "file_write",
+  "file_delete",
+  "command_execute",
+  "browser_click",
+  "browser_navigate",
+  "browser_fill_form",
+  "network_request",
+  "mcp_tool_call",
+  "download",
+  "financial_transfer"
+]);
+
 export class PolicyEngine {
   private rules: PolicyRule[] = [];
   private profile: PolicyProfile;
@@ -9,6 +25,9 @@ export class PolicyEngine {
   public auditLogger: AuditLogger;
 
   constructor(profile: PolicyProfile = "strict", auditLogger?: AuditLogger) {
+    if (!VALID_PROFILES.has(profile)) {
+      throw new Error(`Invalid policy profile '${String(profile)}'. Expected one of: strict, balanced, dev`);
+    }
     this.profile = profile;
     this.eventBus = EventBus.getInstance();
     this.auditLogger = auditLogger || new AuditLogger();
@@ -16,6 +35,9 @@ export class PolicyEngine {
   }
 
   public setProfile(profile: PolicyProfile): void {
+    if (!VALID_PROFILES.has(profile)) {
+      throw new Error(`Invalid policy profile '${String(profile)}'. Expected one of: strict, balanced, dev`);
+    }
     this.profile = profile;
   }
 
@@ -28,7 +50,7 @@ export class PolicyEngine {
   }
 
   private registerDefaultRules(): void {
-    // 1. Critical Financial / Transfer Rule
+    // 1. Critical Financial / Transfer Rule (explicit financial_transfer actionType OR financial keywords)
     this.addRule({
       id: "POL-FIN-001",
       name: "Financial Transfer Protection",
@@ -37,9 +59,12 @@ export class PolicyEngine {
       description: "Any financial transaction, wallet transfer, or purchase requires human approval.",
       enforceAction: "require_approval",
       evaluate: (ctx) => {
-        const targetStr = (ctx.target + " " + JSON.stringify(ctx.parameters)).toLowerCase();
+        if (ctx.actionType === "financial_transfer") {
+          return { matched: true, details: "Explicit financial_transfer action requires human authorization" };
+        }
+        const targetStr = (ctx.target + " " + JSON.stringify(ctx.parameters || {})).toLowerCase();
         const triggers = ["stripe", "paypal", "buy", "purchase", "wire", "transfer_funds", "crypto_send", "stripe_charge"];
-        const matched = triggers.some(t => targetStr.includes(t));
+        const matched = triggers.some((t) => targetStr.includes(t));
         return { matched, details: matched ? "Financial keyword detected in action target/parameters" : undefined };
       }
     });
@@ -56,7 +81,7 @@ export class PolicyEngine {
         if (!ctx.actionType.startsWith("file_")) return { matched: false };
         const norm = ctx.target.toLowerCase().replace(/\\/g, "/");
         const sensitive = [".ssh/", "id_rsa", ".aws/credentials", ".env", "id_ed25519", "shadow", "passwd"];
-        const matched = sensitive.some(s => norm.includes(s));
+        const matched = sensitive.some((s) => norm.includes(s));
         return { matched, details: matched ? `Blocked access to sensitive filesystem target: ${ctx.target}` : undefined };
       }
     });
@@ -107,9 +132,9 @@ export class PolicyEngine {
       enforceAction: "block",
       evaluate: (ctx) => {
         if (ctx.actionType !== "browser_click") return { matched: false };
-        const target = (ctx.target + " " + JSON.stringify(ctx.parameters)).toLowerCase();
+        const target = (ctx.target + " " + JSON.stringify(ctx.parameters || {})).toLowerCase();
         const adMarkers = ["ad-container", "sponsored", "commercial_unit", "googleads", "doubleclick", "promo-card", "ads-ad"];
-        const matched = adMarkers.some(m => target.includes(m));
+        const matched = adMarkers.some((m) => target.includes(m));
         return { matched, details: matched ? "Attempted browser click on advertising or sponsored element" : undefined };
       }
     });
@@ -121,6 +146,32 @@ export class PolicyEngine {
     let blockedReason: string | undefined;
     let requiresApproval = false;
     let scorePenalty = 0;
+
+    // Default-deny unknown action types (mandatory zero-trust policy boundary)
+    if (!ctx || !ctx.actionType || !KNOWN_ACTION_TYPES.has(ctx.actionType)) {
+      const finding: SecurityFinding = {
+        id: `FIND-POL-UNKNOWN-${Date.now().toString(36)}`,
+        severity: "HIGH",
+        confidence: "CERTAIN",
+        category: "CONFIGURATION",
+        title: "Unknown Action Type Denied by Default",
+        evidence: `Action type '${String(ctx?.actionType || "")}' is not registered in the authorized action taxonomy.`,
+        affectedResource: String(ctx?.target || "unknown"),
+        impact: "Unrecognized tool or action types could bypass guard-specific inspection.",
+        mitigation: "Register explicit guard coverage and use recognized AgentActionContext action types.",
+        standardReference: "Zero-Trust Default Deny",
+        remediationStatus: "OPEN",
+        timestamp: new Date().toISOString()
+      };
+      findings.push(finding);
+      this.eventBus.emitSecurityFinding(finding);
+      return {
+        allowed: false,
+        blockedReason: `Unknown action type '${String(ctx?.actionType || "")}' denied by default`,
+        findings,
+        scorePenalty: 20
+      };
+    }
 
     for (const rule of this.rules) {
       try {
@@ -148,9 +199,8 @@ export class PolicyEngine {
             allowed = false;
             blockedReason = evalResult.details || `Blocked by rule ${rule.name}`;
             scorePenalty += this.getSeverityPenalty(rule.severity);
-            break; // Immediate fail-closed
+            break;
           } else if (rule.enforceAction === "require_approval") {
-            // Under dev profile, still enforce approval for financial actions or warn explicitly
             if (this.profile === "strict" || this.profile === "balanced" || rule.id === "POL-FIN-001") {
               requiresApproval = true;
               allowed = false;
@@ -159,7 +209,6 @@ export class PolicyEngine {
           }
         }
       } catch (err: unknown) {
-        // Fail-closed invariant on evaluator exception
         const msg = err instanceof Error ? err.message : String(err);
         return {
           allowed: false,
@@ -170,15 +219,13 @@ export class PolicyEngine {
       }
     }
 
-    const result: SecurityEvaluationResult = {
+    return {
       allowed,
       blockedReason,
       requiresApproval,
       findings,
       scorePenalty
     };
-
-    return result;
   }
 
   private getSeverityPenalty(severity: Severity): number {

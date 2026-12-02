@@ -1,20 +1,22 @@
-# Security Testing & Verification Report
+# Security Testing & Verification
 
-## Verification Summary
-AgentShield Ultimate features comprehensive automated tests covering perimeter guards, runtime isolation, and adversarial attack vectors.
+## Automated Test Suites
 
-## Test Suites
-1. **Core Subsystem**: Risk scoring algorithm, letter grading, audit logger hash chaining.
-2. **Prompt Guard**: Direct jailbreaks, DAN patterns, hidden HTML comment directives, zero-width unicode evasion.
-3. **Browser Guard**: Sponsored search result blocking, ad selector detection, punycode/homograph phishing detection.
-4. **Filesystem Guard**: Path traversal attacks (`../`), sensitive file blocking (`.env`, `.ssh`, `.aws`), symlink escape defenses.
-5. **Network Guard**: Cloud metadata SSRF blocking (`169.254.169.254`), RFC-1918 private IP restrictions.
-6. **Secret Guard**: 50+ high-entropy credential patterns and automated masking.
-7. **Command Guard**: Dangerous system command detection (`rm -rf /`, fork bombs) and unapproved shell chaining.
-8. **Approval Engine**: Cryptographic parameter binding and TTL expiration validation.
-9. **Adversarial Red-Team**: 100% defense verification rate on multi-turn attack scenarios.
+Run the complete build + test suite:
 
-To execute tests:
 ```bash
 npm test
 ```
+
+Suites (`11` total, `85` tests):
+- `tests/adversarial/red-team.test.ts` (5 tests)
+- `tests/security-audit/comprehensive-audit-remediation.test.ts` (15 tests)
+- `tests/security-audit/engineering-audit-remediation.test.ts` (7 tests)
+- `tests/security-audit/independent-regression.test.ts` (18 tests covering `ASH-001`..`ASH-020` and resource bounds)
+- `tests/security-audit/p0-p1-p2-hardening.test.ts` (10 tests covering P0/P1/P2 runtime enforcement, socket pinning, safe command execution, homoglyphs, entropy secrets, DOM/MCP proxy, HMAC logs, CSRF, and property-based fuzzing)
+- `tests/security-audit/regression-audit.test.ts` (9 tests)
+- `tests/unit/browser-guard.test.ts` (4 tests)
+- `tests/unit/core.test.ts` (4 tests)
+- `tests/unit/filesystem-network.test.ts` (4 tests)
+- `tests/unit/prompt-guard.test.ts` (5 tests)
+- `tests/unit/secrets-commands-approval.test.ts` (4 tests)
